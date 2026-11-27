@@ -18,34 +18,39 @@ uvicorn app.main:app --reload --port 8000
 
 Interactive docs while it runs: <http://localhost:8000/docs>
 
-## The monthly window
+## Which month a sign-up buys
 
-A window runs from the **6th of one month to the 5th of the next**, and fills
-that next month's edition. Pay on 6 October and you are buying the November
-letter. Windows run back to back — one shuts, the next opens the following day
-— so there is never a stretch when the club cannot be joined.
+The calendar decides, and nothing else: **this month until the 5th, next month
+from the 6th**. Pay on 3 November and you are in the November batch; pay on 6
+November and you are in December's. The 5th is the last day an address can
+still make that month's envelopes.
 
-`OPEN_DAY` and `CLOSE_DAY` in `app/cycles.py` are the rule; the `cycles` table
-is the exception, and whatever a row says wins for that month.
+`cycles.selling_now()` is the whole rule. There is no admin control for it any
+more — the panel's Edition tab went in November 2026 — and nothing is ever
+marked "sold out": to stop taking orders, turn the plans off in the Prices tab
+(`plans.active`), which is what the order form actually reads.
 
-**Counting a month is on its own clock.** `DISPATCHED_AFTER` (10 days past the
-close) is when a month's envelopes are counted against everyone's remaining
-total. It used to key off the next window opening, which worked only while that
-was the 15th. With windows opening on the 6th that test would fire the day
-after a window shut — before a single envelope had been posted — and expire
-every one-month reader on the way out of the door.
+**Counting rides on the same clock.** The first request after the month turns
+closes the one before it: every active reader has one envelope counted against
+them, so a one-month reader is finished and a three-month one has two to go.
+See *How a subscription is counted down* below.
 
 ## Where the post goes
 
 `app/countries.py` is the rule, and `/api/config` serves the same list to the
 form, so the dropdown cannot offer somewhere an order would be refused for.
 
-The EU, the EEA and the UK are **excluded on purpose**: consumer law there
-gives a distance buyer fourteen days to withdraw and be refunded in full,
-including the envelope already posted. That right follows the buyer, so it
-would bind this business the moment it sold to Dublin. `refusal()` says so in
-words a reader can act on, and aliases mean somebody typing "England" is told
-we do not post there rather than that England is not a place.
+The **twenty-seven EU member states** are excluded on purpose, and only those:
+consumer law there gives a distance buyer fourteen days to withdraw and be
+refunded in full, including the envelope already posted. That right follows the
+buyer, so it would bind this business the moment it sold to Dublin. On top of
+it the EU began charging duty on low-value imports in July 2026.
+
+Everywhere else is open — the **United Kingdom** (added November 2026),
+Switzerland, Norway, Iceland and the rest of non-EU Europe included.
+`refusal()` says so in words a reader can act on, and aliases mean somebody
+typing "Bavaria" is told we do not post there rather than that it is not a
+place.
 
 India is ₹375 a letter; everywhere else is **$12**, in USD — Razorpay raises
 USD orders on this account, so a foreign card is charged in dollars rather than
@@ -191,14 +196,13 @@ retries non-2xx replies and eventually disables a webhook that keeps failing.
 | Method | Path | What it does |
 | --- | --- | --- |
 | `GET` | `/api/health` | Liveness plus a database ping |
-| `GET` | `/api/config` | Everything the page reads at load: the edition on sale (open or sold out), prices, this edition's envelope and photo, the gallery |
-| `GET` | `/api/media/{id}` | One photograph, cached for good (a new upload is a new id) |
-| `POST` | `/api/subscriptions` | Create or update a sign-up — refused with 409 while the edition is sold out |
+| `GET` | `/api/config` | Everything the page reads at load: the month on sale, prices, the countries we post to, the "What's Inside ?" photograph |
+| `GET` | `/api/media/{id}` | The photograph, cached for good (a new upload is a new id) |
+| `POST` | `/api/subscriptions` | Create or update a sign-up |
 | `GET` | `/api/subscriptions/{id}` | Read one back |
 | `POST` | `/api/subscriptions/{id}/order` | Re-open checkout for an unpaid sign-up |
 | `POST` | `/api/subscriptions/{id}/verify` | Confirm a Razorpay payment (signature checked) |
 | `POST` | `/api/payments/webhook` | Razorpay's own report of the same payment |
-| `POST` | `/api/international-interest` | "Tell me when you post to my country" |
 
 ### The admin panel's API
 
@@ -211,14 +215,20 @@ needs `Authorization: Bearer <token>`, the token `/login` hands back.
 | `POST` | `/api/admin/logout` | End this session |
 | `POST` | `/api/admin/password` | Change your password; signs out every other session |
 | `GET` | `/api/admin/overview` | Everything the dashboard shows |
-| `PUT` | `/api/admin/edition` | `{cycle, status}` — which edition is on sale, open or sold out. Moving forward counts the old edition's envelopes |
-| `PUT` | `/api/admin/editions/{cycle}` | `{items, envelope_media_id}` — what is in that envelope, and its photo |
-| `GET` | `/api/admin/editions/{cycle}/export` | That edition's readers as Excel (Signed up / To post) |
+| `GET` | `/api/admin/months/{cycle}/export` | That month's readers as Excel (To post / Signed up) |
 | `GET` | `/api/admin/subscriptions` | Search readers |
 | `POST` | `/api/admin/subscriptions/{id}/status` | Cancel or reinstate a reader |
-| `PUT` | `/api/admin/plans/{region}/{months}` | Change a price (per month, in paise or cents) |
-| `POST` | `/api/admin/media?kind=gallery\|envelope&caption=` | Upload a photo — the body is the image itself |
-| `DELETE` | `/api/admin/media/{id}` | Delete a photo |
+| `PUT` | `/api/admin/plans/{region}/{months}` | Change a price (per month, in paise or cents). `active: false` takes that length off sale |
+| `PUT` | `/api/admin/inside-image` | `{media_id}` — the "What's Inside ?" photograph, or null to take it off |
+| `POST` | `/api/admin/media?kind=inside` | Upload a photo — the body is the image itself |
+| `DELETE` | `/api/admin/media/{id}` | Delete a photo the site is not showing |
+| `GET`/`POST` | `/api/admin/publish` | Where the last publish got to / send everything now |
+
+The edition, envelope-contents, gallery, site-image and theme routes were
+retired in November 2026 with the panel tabs that used them. **The month on
+sale now follows the calendar** — this month until the 5th, next month from the
+6th — and the first request of a new month counts the previous month's
+envelopes against every reader. See `app/cycles.py`.
 
 **Security, in short.** Passwords are stored as salted scrypt hashes, never as
 text; accounts are made only with `python -m app.create_admin`, so there is no
@@ -339,11 +349,10 @@ see it: a subscriber row records what was actually charged, and history must not
 be rewritten by a later price change. From October 2026: India ₹549 / ₹500 /
 ₹450 a month for 1 / 3 / 12 months; abroad $13 for one letter.
 
-**`cycles`** is one row per *edition* — the month an envelope goes out — with
-its status (`open` or `sold_out`) and what is in that envelope. **There are no
-sign-up dates any more.** Which edition is on sale is set by hand in the admin
-panel and kept in `current_edition`; every purchase records the edition it
-bought into, in `payments.cycle`.
+**`cycles`** is one row per month an envelope goes out in. **The month on sale
+follows the calendar**: this month until the 5th, next month from the 6th
+(`cycles.selling_now()`). `current_edition` caches which one that is, and every
+purchase records the month it bought into, in `payments.cycle`.
 
 **`subscribers`** carries `plan_months` (1, 3, 6 or 12) and `deliveries_remaining`,
 a counter that starts at the plan length *when the payment clears*, not at
@@ -365,23 +374,29 @@ atomic — a dropped connection cannot leave half the list decremented — and
 `last_counted_cycle < :cycle` makes it idempotent, so running it twice for the
 same month is a no-op the second time.
 
-**When it runs.** An edition is counted when the panel *moves past it* — when
-November goes on sale, October is counted (`cycles.close_edition()`). Marking
-October sold out does not count it; only moving on does. Only the edition that
-was on sale is counted, since it is the only one anybody could have bought
-into.
+**When it runs.** The first request after the calendar moves on. `cycles.
+current()` notices that the month it has cached is behind `selling_now()`,
+hands over to the new month and counts the old one (`close_edition()`). Only
+the month that was on sale is counted, since it is the only one anybody could
+have bought into.
+
+The hand-over is one statement — `update current_edition ... where cycle <
+:wanted` — so of two requests arriving in the same instant exactly one does
+the counting; the other finds the row already moved.
 
 The export still lists October's readers after the count: its **To post** sheet
 takes in everyone counted *for* October, so the list is right while the
 envelopes are still being packed and the site has already moved on.
 
-A payment that clears after its edition was counted — begun for October,
-finished after November opened — joins the edition on sale instead, so it is
+A payment that clears after its month was counted — begun for October,
+finished after November opened — joins the month now on sale instead, so it is
 never counted for an envelope already packed without it.
 
-**Housekeeping.** `cycles.sweep()` discards sign-ups abandoned for 24 hours and
-expired admin sessions. It rides on `GET /api/config` and the panel's overview,
-since Render's free plan has no cron.
+**Housekeeping.** `cycles.sweep()` reconciles payments left pending at the
+gateway, discards sign-ups abandoned for 24 hours, and clears expired admin
+sessions. It rides on `GET /api/config` and the panel's overview, since
+Render's free plan has no cron — and so does moving the month on, which is
+`current()`'s job rather than the sweep's.
 
 **Expired, not deleted.** An expired subscription drops off every list
 immediately, but the row stays. A Razorpay chargeback can arrive months after

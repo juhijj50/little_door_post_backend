@@ -219,58 +219,6 @@ class SubscriptionOut(BaseModel):
 
 
 
-class InternationalInterestIn(BaseModel):
-    """"Tell me when you post to my country."
-
-    Deliberately small. Posting abroad is not open — the export process is
-    still being set up — so asking for an address would be collecting something
-    we have no use for and no right to keep. A handle to reply to and a country
-    to count is the whole of it.
-    """
-
-    instagram: Str = Field(min_length=1, max_length=120)
-    country: Str = Field(min_length=2, max_length=60)
-    # Optional, and genuinely so. Instagram is how this club talks to people,
-    # but a message from an account you do not follow lands in a request folder
-    # nobody checks, so an email is offered as the surer way to be reached.
-    email: EmailStr | None = None
-
-    @field_validator("instagram")
-    @classmethod
-    def clean_handle(cls, v: str) -> str:
-        """Accept "@name", "name", or a full profile URL — store the handle.
-
-        Same rule as the sign-up form's, so one person is recognisable across
-        both lists however they happened to type it that day.
-        """
-        handle = re.sub(r"^https?://(www\.)?instagram\.com/", "", v, flags=re.I)
-        handle = re.split(r"[/?]", handle)[0].lstrip("@").strip()
-        if not handle:
-            raise ValueError("Instagram handle is required")
-        if not HANDLE_RE.match(handle):
-            raise ValueError("That Instagram handle has characters Instagram does not allow")
-        return handle
-
-    @field_validator("country")
-    @classmethod
-    def tidy_country(cls, v: str) -> str:
-        """Collapse the spacing and drop anything that is plainly not a place.
-
-        Not checked against a list of countries on purpose: the point is to
-        find out where readers actually are, and a list would quietly turn
-        somewhere we had not thought of into a validation error.
-        """
-        country = re.sub(r"\s+", " ", v).strip(" ,.")
-        if not country or not re.search(r"[A-Za-z]", country):
-            raise ValueError("Tell us which country you are in")
-        return country
-
-
-class InternationalInterestOut(BaseModel):
-    instagram: str
-    country: str
-    already_on_list: bool
-
 class PaymentOut(BaseModel):
     """What the sign-up form needs to open checkout.
 
@@ -322,57 +270,11 @@ class PasswordIn(BaseModel):
     new_password: str = Field(min_length=10, max_length=200)
 
 
-CYCLE_PATTERN = r"^20\d\d-(0[1-9]|1[0-2])$"
-
-
-class EditionIn(BaseModel):
-    """Which edition is on sale, and whether it has sold out."""
-
-    cycle: Str = Field(pattern=CYCLE_PATTERN, description="'YYYY-MM', e.g. '2026-11'.")
-    status: Literal["open", "sold_out"]
-
-
-class EnvelopeItem(BaseModel):
-    title: Str = Field(min_length=1, max_length=80)
-    detail: Str = Field(default="", max_length=300)
-
-
-class EditionContentsIn(BaseModel):
-    """What is in one edition's envelope, in the order the site shows it, and
-    the photograph of that envelope (an id from an upload with kind=envelope)."""
-
-    items: list[EnvelopeItem] = Field(min_length=1, max_length=20)
-    envelope_media_id: str | None = None
-    # This edition's giveaway code; empty or null means it has none.
-    giveaway_code: Str | None = Field(default=None, max_length=40)
-
-
-class SiteImageIn(BaseModel):
-    """Change one site slot. Send only what is changing:
-
-    - `media_id`: an id from an upload with kind=site, or null to go back to
-      the site's built-in picture;
-    - `text_tone`: the colour of the words over the picture — "light" (white)
-      or "dark" (black).
-    """
+class InsideImageIn(BaseModel):
+    """The photograph under "What's Inside ?" on the landing page: an id from
+    an upload with kind=inside, or null to take it off."""
 
     media_id: str | None = None
-    text_tone: Literal["light", "dark"] | None = None
-    # Framing: the point kept in view (% across, % down) and the zoom.
-    pos_x: int | None = Field(default=None, ge=0, le=100)
-    pos_y: int | None = Field(default=None, ge=0, le=100)
-    zoom: int | None = Field(default=None, ge=100, le=300)
-
-
-class ThemeIn(BaseModel):
-    """The colours of the buttons, headings, form highlights and envelope
-    numbers — send any of them."""
-
-    buttons: Str | None = Field(default=None, max_length=30)
-    headings: Str | None = Field(default=None, max_length=30)
-    # "" puts these back to following the buttons' colour.
-    form: Str | None = Field(default=None, max_length=30)
-    numbers: Str | None = Field(default=None, max_length=30)
 
 
 class PlanIn(BaseModel):

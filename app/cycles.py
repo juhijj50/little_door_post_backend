@@ -1,19 +1,22 @@
-"""Editions: which month's envelope is on sale, and what happens when it moves on.
+"""Months: which month's envelope a sign-up buys into, and when one is counted.
 
-An *edition* is the month an envelope goes out, written 'YYYY-MM' and filed in
-the `cycles` table. Which edition is on sale, and whether it has sold out, is
-set by hand from the admin panel — there are no sign-up dates any more:
+A *month* (the database calls it a cycle, written 'YYYY-MM') is one batch of
+envelopes. Which one is on sale follows the calendar and nothing else:
 
-    October 2026 · open       sign-ups buy into the October envelope
-    October 2026 · sold out   the site says October is sold out, November
-                              opens soon, and sign-ups are refused
-    November 2026 · open      selling again, now for November
+    the 1st to the 5th     this month's batch, which has not gone out yet
+    the 6th onwards        next month's
 
-Moving the edition forward is also what counts the envelopes: every edition
-before the new one is rolled over, so a one-month October reader is finished
-and a three-month one has two to go. That used to happen on a timer, ten days
-after a date-based window closed; with the dates gone, the edition moving on
-is the one moment that reliably means "that month is done".
+There is no button for it any more. The admin panel used to set the month by
+hand, and moving it forward was also what counted the envelopes; with that tab
+gone, the calendar does both. The first request after the month turns closes
+the one before it — every active reader has an envelope counted against them,
+so a one-month reader is finished and a three-month one has two to go — and
+opens the new one.
+
+Counting is safe to repeat and safe under load. `deliveries` holds one row per
+reader per month and its primary key is the guard, and the hand-off itself is a
+single UPDATE with `where cycle < the new month`, so of two requests arriving at
+the same moment exactly one does the closing.
 """
 
 from __future__ import annotations
@@ -26,9 +29,8 @@ from .db import fetch_all, fetch_one
 
 log = logging.getLogger("littledoorpost.cycles")
 
-# Indian time, for the one place a date is still worked out: the fallback if
-# the current edition has somehow gone missing. India has no daylight saving,
-# so a fixed offset is exact.
+# Indian time, which is what decides the month on sale. India has no daylight
+# saving, so a fixed offset is exact.
 IST = timezone(timedelta(hours=5, minutes=30))
 
 CYCLE_RE = re.compile(r"^(20\d\d)-(0[1-9]|1[0-2])$")
@@ -37,38 +39,6 @@ MONTH_NAMES = (
     "January", "February", "March", "April", "May", "June",
     "July", "August", "September", "October", "November", "December",
 )
-
-STATUSES = ("open", "sold_out")
-
-# What is in an envelope until an edition says otherwise. Every edition can
-# have its own list, edited from the admin panel; a new edition starts with a
-# copy of the last one's. This is only what the very first edition starts from.
-#
-# The pieces are named, every one of them. A subscription whose contents are a
-# surprise reads to a payment aggregator as a category it does not support, and
-# this business has been turned down on exactly that ground once already — so
-# whatever an edition lists, it should stay a list of real, printed things.
-DEFAULT_CONTENTS = [
-    {"title": "A letter from Iris",
-     "detail": "Two printed pages from the corner of the world she has wandered into this month."},
-    {"title": "A letter from someone she met",
-     "detail": "One printed page from a person who lives there — or lived there, long ago."},
-    {"title": "A place sticker",
-     "detail": "A die-cut sticker of that month's corner of the world."},
-    {"title": "A character sticker",
-     "detail": "A die-cut sticker of Iris, or of somebody she met on the way."},
-    {"title": "An art print",
-     "detail": "A small illustrated print on card, drawn from that month's place."},
-    {"title": "An activity sheet",
-     "detail": "One page — a puzzle, a recipe from that place, or something to make."},
-    {"title": "A special poem",
-     "detail": "Written for that month by a friend of Iris, and printed to keep."},
-    {"title": "A stamp of the place",
-     "detail": "A printed paper stamp of that month's corner of the world, for your passport."},
-    {"title": "A Wanderland Passport",
-     "detail": "For first-time subscribers. A booklet with a page for every door, "
-               "and a stamp to paste in each time a letter lands."},
-]
 
 
 def valid_cycle(cycle: str) -> bool:
@@ -93,84 +63,75 @@ def month_name(cycle: str) -> str:
 
 
 def describe(row: dict) -> dict:
-    """An edition as the site and the panel read it."""
+    """The month on sale, as the site and the panel read it."""
     cycle = row["cycle"]
     return {
         "cycle": cycle,
         "name": month_name(cycle),
-        "status": row["status"],
-        "open": row["status"] == "open",
         "next": {"cycle": shift(cycle, 1), "name": month_name(shift(cycle, 1))},
     }
 
 
-def _fallback_cycle(now: datetime | None = None) -> str:
-    """The edition the old date rule would be selling. Only used if the
-    current-edition row is missing, which the migration makes sure it is not."""
+def selling_now(now: datetime | None = None) -> str:
+    """The month a sign-up made right now buys into: this month until the 5th,
+    next month from the 6th — the 5th being the last day an address can still
+    make this month's batch."""
     now = (now or datetime.now(IST)).astimezone(IST)
     cycle = f"{now.year}-{now.month:02d}"
     return cycle if now.day <= 5 else shift(cycle, 1)
-
-
-async def current() -> dict:
-    """The edition on sale right now: its row, plus `open`."""
-    row = await fetch_one(
-        "select c.* from current_edition e join cycles c on c.cycle = e.cycle"
-    )
-    if row is None:
-        log.error("no current edition set - falling back to the date rule")
-        row = await set_current(_fallback_cycle(), "open")
-    return {**row, "open": row["status"] == "open"}
 
 
 async def get(cycle: str) -> dict | None:
     return await fetch_one("select * from cycles where cycle = %s", (cycle,))
 
 
-async def set_current(cycle: str, status: str) -> dict:
-    """Put an edition on sale (or mark it sold out) and make it the current one.
-
-    A month that has never been an edition before starts with a copy of the
-    most recent envelope contents, so moving on to November does not leave the
-    site listing nothing while the new list is written. Its photograph is not
-    copied — that is of one particular envelope.
-    """
-    row = await fetch_one(
-        """
-        insert into cycles (cycle, status, contents)
-        values (%(cycle)s, %(status)s,
-                (select contents from cycles
-                  where contents is not null and cycle <> %(cycle)s
-                  order by cycle desc limit 1))
-        on conflict (cycle) do update set
-            status = excluded.status,
-            updated_at = now()
-        returning *
-        """,
-        {"cycle": cycle, "status": status},
-    )
-    await fetch_one(
-        """
-        insert into current_edition (singleton, cycle) values (true, %s)
-        on conflict (singleton) do update set cycle = excluded.cycle, updated_at = now()
-        returning cycle
-        """,
+async def _ensure(cycle: str) -> dict:
+    """The row for a month, made if this is the first time we have seen it."""
+    return await fetch_one(
+        "insert into cycles (cycle) values (%s) "
+        "on conflict (cycle) do update set updated_at = now() returning *",
         (cycle,),
     )
-    return row
 
 
-async def contents_for(row: dict | None) -> list[dict]:
-    """What is in an edition's envelope. An edition that has no list of its own
-    shows the most recent one that does, then the default."""
-    if row and row.get("contents"):
-        return row["contents"]
-    earlier = await fetch_one(
-        "select contents from cycles where contents is not null "
-        "and (%s::text is null or cycle <= %s) order by cycle desc limit 1",
-        ((row or {}).get("cycle"), (row or {}).get("cycle")),
+async def current() -> dict:
+    """The month on sale, catching the calendar up if it has moved on.
+
+    The catch-up is one statement — `where cycle < %(wanted)s` — so two
+    requests arriving in the same instant cannot both close the old month: the
+    second finds the row already moved and its UPDATE returns nothing.
+
+    A month set further ahead by hand is left where it is; this only ever moves
+    forward.
+    """
+    wanted = selling_now()
+    row = await fetch_one(
+        "select c.* from current_edition e join cycles c on c.cycle = e.cycle"
     )
-    return (earlier or {}).get("contents") or DEFAULT_CONTENTS
+    if row is not None and row["cycle"] >= wanted:
+        return row
+
+    await _ensure(wanted)
+
+    if row is None:
+        log.warning("no month on record - starting at %s", wanted)
+        await fetch_one(
+            "insert into current_edition (singleton, cycle) values (true, %s) "
+            "on conflict (singleton) do update set cycle = excluded.cycle, "
+            "updated_at = now() returning cycle",
+            (wanted,),
+        )
+        return await get(wanted)
+
+    moved = await fetch_one(
+        "update current_edition set cycle = %s, updated_at = now() "
+        "where cycle < %s returning cycle",
+        (wanted, wanted),
+    )
+    if moved:
+        log.info("month moved from %s to %s", row["cycle"], wanted)
+        await close_edition(row["cycle"])
+    return await get(wanted)
 
 
 async def roll_over(cycle: str) -> int:
@@ -216,23 +177,20 @@ async def roll_over(cycle: str) -> int:
 
     if rows:
         done = sum(1 for r in rows if r["status"] == "expired")
-        log.info("edition %s: counted %d subscriptions, %d finished", cycle, len(rows), done)
+        log.info("%s: counted %d subscriptions, %d finished", cycle, len(rows), done)
     return len(rows)
 
 
 async def close_edition(cycle: str) -> int:
-    """Count the envelopes of the edition that was on sale, as the panel moves
-    on past it. Returns how many readers were counted.
+    """Count the envelopes of the month that has just ended. Returns how many
+    readers were counted.
 
-    Only that one edition. It is the only one anybody could have bought into,
-    so it is the only one with readers not yet counted — an edition whose
-    contents were written ahead of time but that never went on sale has nobody
-    to count, and must not take an envelope off anyone. A payment that clears
-    late, after this has run, joins the edition on sale instead (see _promote
-    in routers/subscriptions.py).
+    Only that one month. It is the only one anybody could have bought into, so
+    it is the only one with readers not yet counted. A payment that clears
+    late, after this has run, joins the month now on sale instead (see
+    _promote in routers/subscriptions.py).
 
     Safe to repeat: roll_over() skips anyone already counted for the month.
-    Reversible: undo_edition() gives the envelopes back.
     """
     counted = await roll_over(cycle)
     await fetch_one(
@@ -243,76 +201,20 @@ async def close_edition(cycle: str) -> int:
     return counted
 
 
-async def last_counted() -> str | None:
-    """The most recent edition anybody was counted for — the one Undo works on."""
-    row = await fetch_one("select max(cycle) as cycle from deliveries")
-    return row["cycle"] if row else None
-
-
-async def undo_edition(cycle: str) -> int:
-    """Take back the count of one edition: every reader counted for it gets
-    that envelope back, and the edition goes back on the site as it was.
-
-    For a mistaken "Open next month". Only the most recent counted edition can
-    be undone (the admin route checks), so the history underneath stays
-    straight. A cancelled reader stays cancelled; an expired one is active
-    again, since they are owed that envelope once more.
-
-    Returns how many readers it gave an envelope back to.
-    """
-    rows = await fetch_all(
-        """
-        with removed as (
-            delete from deliveries where cycle = %(cycle)s returning subscriber_id
-        )
-        update subscribers s set
-            deliveries_remaining = case when s.status = 'cancelled'
-                                        then s.deliveries_remaining
-                                        else s.deliveries_remaining + 1 end,
-            status = case when s.status = 'expired' then 'active' else s.status end,
-            -- The latest month still on record for them, now that this one
-            -- is not. The delete above is not visible inside this statement,
-            -- hence the explicit `<>`.
-            last_counted_cycle = (select max(d.cycle) from deliveries d
-                                  where d.subscriber_id = s.id and d.cycle <> %(cycle)s),
-            updated_at = now()
-        from removed r
-        where s.id = r.subscriber_id
-        returning s.reference
-        """,
-        {"cycle": cycle},
-    )
-    await fetch_one(
-        "update cycles set rolled_over_at = null, updated_at = now() "
-        "where cycle = %s returning cycle",
-        (cycle,),
-    )
-    await fetch_one(
-        """
-        insert into current_edition (singleton, cycle) values (true, %s)
-        on conflict (singleton) do update set cycle = excluded.cycle, updated_at = now()
-        returning cycle
-        """,
-        (cycle,),
-    )
-    log.info("edition %s: count undone for %d readers", cycle, len(rows))
-    return len(rows)
-
-
-# The posting list for one edition: who that month's envelope goes to.
+# The posting list for one month: who that month's envelope goes to.
 #
-# No forecasting. A list exists only for an edition that is on sale or has
-# been posted:
+# No forecasting. A list exists only for a month that is on sale or has been
+# posted:
 #
 #   Counted for it already — a row in `deliveries`. That keeps a past month's
 #   list complete for good, longer plans included.
 #
-#   The edition on sale now — also everyone with envelopes still owed. Opening
-#   an edition counts the one before it, so at that moment "still owed" is
-#   exactly who this edition goes to: a one-month October reader is at 0 by
+#   The month on sale now — also everyone with envelopes still owed. Opening a
+#   month counts the one before it, so at that moment "still owed" is exactly
+#   who this month's envelope goes to: a one-month October reader is at 0 by
 #   the time November opens; a six-month one still has five.
 #
-# An edition not open yet has no list until it is.
+# A month that has not come round yet has no list until it does.
 COUNTED_SQL = """
     exists (select 1 from deliveries d
             where d.subscriber_id = s.id and d.cycle = %(cycle)s)
@@ -396,7 +298,8 @@ async def discard_abandoned() -> dict:
 async def sweep() -> None:
     """Housekeeping that rides along on ordinary requests — Render's free plan
     has no cron, and a sleeping service would miss one anyway: abandoned
-    sign-ups, and admin sessions that have run out.
+    sign-ups, and admin sessions that have run out. Moving the month on is
+    current()'s job and happens on the first request of the new month.
 
     Reconcile runs *before* the discard: it asks Razorpay about any payment
     still `pending` past the deadline and credits the ones that were really

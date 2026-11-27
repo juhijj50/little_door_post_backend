@@ -8,15 +8,12 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from .. import (
-    countries, cycles, design, founding, giveaway, identity, mail, media, payments, plans,
-    ratelimit,
+    countries, cycles, founding, identity, mail, media, payments, plans, ratelimit,
 )
 from ..config import get_settings, make_reference
 from ..cycles import month_name
 from ..db import fetch_all, fetch_one
 from ..models import (
-    InternationalInterestIn,
-    InternationalInterestOut,
     PaymentOut,
     RazorpayVerifyIn,
     SubscribeResponse,
@@ -27,10 +24,6 @@ from ..models import (
 log = logging.getLogger("littledoorpost.subscriptions")
 
 router = APIRouter(prefix="/api", tags=["subscriptions"])
-
-# What goes in an envelope is set per edition from the admin panel now — see
-# `contents` on the cycles table, and DEFAULT_CONTENTS in app/cycles.py for
-# what the first edition started from.
 
 
 def _out(row: dict) -> SubscriptionOut:
@@ -58,14 +51,6 @@ def _out(row: dict) -> SubscriptionOut:
             plans.display(row["rate_minor"], currency)
             if row.get("rate_minor") and currency else None
         ),
-    )
-
-
-def sold_out_message(edition: dict) -> str:
-    described = cycles.describe(edition)
-    return (
-        f"The {described['name']} edition is sold out. "
-        f"The {described['next']['name']} edition opens soon — nothing has been charged."
     )
 
 
@@ -103,19 +88,6 @@ async def _payment_for(row: dict, payment: dict | None = None) -> PaymentOut:
 
     amount, currency = payment["amount_minor"], payment["currency"]
     shown = plans.display(amount, currency)
-
-    # Sold out since this sign-up was started: no new order. An order already
-    # open in Razorpay can still complete, and is honoured if it does — the
-    # money has moved by then — but nobody is handed a fresh way to pay.
-    edition = await cycles.current()
-    if not edition["open"]:
-        return PaymentOut(
-            enabled=False,
-            amount_minor=amount,
-            amount_display=shown,
-            currency=currency,
-            message=sold_out_message(edition),
-        )
 
     if not payments.payments_available():
         return PaymentOut(
@@ -279,17 +251,9 @@ async def _confirm_to_reader(row: dict, credited: dict) -> None:
     amount = plans.display(credited["amount_minor"], credited["currency"])
     envelopes = "one envelope" if months == 1 else f"{months} envelopes, one a month"
     edition = month_name(row["cycle"])
-    # A giveaway: that edition's envelope was not charged for.
-    paid_line = (
-        f"There is nothing to pay for {envelopes}" if not credited["amount_minor"]
-        else f"You have paid {amount} for {envelopes}"
-    )
+    paid_line = f"You have paid {amount} for {envelopes}"
 
     try:
-        items = await cycles.contents_for(await cycles.get(row["cycle"]))
-        contents = "\n".join(
-            f"  - {i['title']}" + (f": {i['detail']}" if i.get("detail") else "") for i in items
-        )
         await mail.notify(
             f"Your letters are on their way, {row['first_name']}",
             f"""Dear {row['first_name']},
@@ -409,8 +373,8 @@ async def _credit(payment: dict, razorpay_payment_id: str | None) -> dict:
             ) + "\n"
 
         await mail.notify(
-            f"{'Paid' if credited['amount_minor'] else 'Giveaway'}: {row['full_name']} — {amount}",
-            f"{row['full_name']} has {'paid' if credited['amount_minor'] else 'signed up with a giveaway code'} for {length}"
+            f"Paid: {row['full_name']} — {amount}",
+            f"{row['full_name']} has paid for {length}"
             f"{'' if months == 1 else f' at {rate} a month'}"
             f" — one envelope each month.\n\n"
             f"  Reference : {row['reference']}\n"
@@ -504,117 +468,28 @@ async def reconcile_pending_payments() -> dict:
     return {"credited": credited, "cleared": cleared}
 
 
-@router.post(
-    "/international-interest",
-    response_model=InternationalInterestOut,
-    status_code=201,
-    dependencies=[
-        Depends(ratelimit.limit(
-            "international", times=20, seconds=3600,
-            message="Too many requests from here. Try again in an hour.",
-        ))
-    ],
-)
-async def register_international_interest(body: InternationalInterestIn) -> InternationalInterestOut:
-    """"Tell me when you post to my country."
-
-    Posting abroad is not open, so this sells nothing and takes no address. It
-    records a handle to reply to and a country to count, and emails so the list
-    can be acted on rather than merely accumulated.
-
-    Asking twice updates the one row instead of making a second: the handle,
-    folded to lower case, is the key. Somebody who signs up and forgets and
-    signs up again is one keen reader, not two.
-    """
-    key = body.instagram.casefold()
-
-    row = await fetch_one(
-        """
-        insert into international_interest (instagram_key, instagram, country, email)
-        values (%(key)s, %(instagram)s, %(country)s, %(email)s)
-        on conflict (instagram_key) do update set
-            instagram  = excluded.instagram,
-            country    = excluded.country,
-            -- A second sign-up without an email must not wipe one already
-            -- given; it is the only reliable way we have to reach them.
-            email      = coalesce(excluded.email, international_interest.email),
-            updated_at = now()
-        returning *, (xmax <> 0) as existed
-        """,
-        {
-            "key": key,
-            "instagram": body.instagram,
-            "country": body.country,
-            "email": body.email,
-        },
-    )
-
-    # Only worth an email the first time. A reader re-submitting the form
-    # should not ring the bell again.
-    if not row["existed"]:
-        try:
-            waiting = await fetch_one(
-                "select count(*) as n from international_interest where notified_at is null"
-            )
-            await mail.notify(
-                f"Abroad: @{row['instagram']} in {row['country']}",
-                f"""@{row['instagram']} would like the post in {row['country']}.
-
-  Instagram : @{row['instagram']}
-  Country   : {row['country']}
-  Email     : {row['email'] or '(none given)'}
-
-{waiting['n']} waiting to be told, in total.
-The whole list is in the international_interest table.
-""",
-            )
-        except Exception:  # noqa: BLE001 — their request is saved either way
-            log.exception("international interest saved but not emailed: %s", key)
-
-    return InternationalInterestOut(
-        instagram=row["instagram"],
-        country=row["country"],
-        already_on_list=bool(row["existed"]),
-    )
-
-
 @router.get("/config")
 async def config() -> dict:
-    """Everything the page reads at load, in one request: the edition on sale
-    and whether it has sold out, the prices, what is in this month's envelope,
-    and the gallery.
+    """Everything the page reads at load, in one request: the month a sign-up
+    starts with, the prices, the countries we post to, and the "What's Inside ?"
+    photograph.
 
     One request rather than several on purpose — the API sleeps on Render's
     free tier, and this is the call that wakes it.
     """
     await cycles.sweep()
     edition = await cycles.current()
-    items = await cycles.contents_for(edition)
 
     return {
         "edition": cycles.describe(edition),
-        # Kept for anything still reading the old names.
-        "signupOpen": edition["open"],
         "cycle": edition["cycle"],
         "plans": await plans.catalogue(),
         "paymentsEnabled": payments.payments_available(),
         "paymentsMessage": None if payments.payments_available() else payments.PAYMENTS_PENDING_MESSAGE,
         "internationalOpen": bool(await plans.for_region("international")),
         "countries": countries.INTERNATIONAL,
-        "envelope": {
-            "items": items,
-            "image": media.url(edition.get("envelope_media_id")),
-        },
-        "gallery": [
-            {"id": g["id"], "url": g["url"], "caption": g["caption"]}
-            for g in await media.gallery()
-        ],
-        # The hero picture and the two section backgrounds, where the panel
-        # has set one; null means the site's built-in one.
-        "siteImages": await media.site_images(),
-        # The colour palettes of the buttons and the headings, by name — the
-        # site turns each into colours (react-app/src/theme.js).
-        "theme": await design.theme(),
+        # The one picture the panel still sets. Null until one is uploaded.
+        "inside": await media.inside(),
     }
 
 
@@ -633,14 +508,6 @@ async def create_subscription(body: SubscriberIn) -> SubscribeResponse:
     await cycles.sweep()
     cycle = await cycles.current()
 
-    # Sold out is set by hand from the admin panel, and it is a hard stop: the
-    # page says so too, but a page is a suggestion and this is the rule.
-    if not cycle["open"]:
-        raise HTTPException(
-            status_code=409,
-            detail={"error": sold_out_message(cycle), "fields": {}, "soldOut": True},
-        )
-
     plan = await plans.get(body.region, body.plan_months)
     if not plan:
         raise HTTPException(
@@ -655,27 +522,22 @@ async def create_subscription(body: SubscriberIn) -> SubscribeResponse:
     # longer commitment at a better monthly rate, not a bundle bought at once —
     # one letter still arrives each month — so the charge is rate x months.
     #
-    # The giveaway code of the edition on sale (set in the admin panel) makes
-    # that edition free: that one envelope is not charged for, and any months
-    # after it are, at the ordinary rate. Looked at first, because a founding
-    # code is checked against a phone number and would refuse this one as
-    # somebody else's.
-    free, problem = giveaway.is_free(body.promo_code, cycle), None
-    if free:
-        rate, applied_code = plan["amount_minor"], body.promo_code
-    else:
-        rate, applied_code, problem = await founding.rate_for(
-            phone=body.phone,
-            region=body.region,
-            code=body.promo_code,
-            standard_minor=plan["amount_minor"],
-        )
+    # A code, if one was quoted, is a founding member's: it is checked against
+    # the phone number it was issued to, and gives that reader the twelve-month
+    # rate however short a plan they take. Per-month giveaway codes went with
+    # the panel's Envelope tab in Nov 2026.
+    rate, applied_code, problem = await founding.rate_for(
+        phone=body.phone,
+        region=body.region,
+        code=body.promo_code,
+        standard_minor=plan["amount_minor"],
+    )
     if problem:
         raise HTTPException(
             status_code=422,
             detail={"error": problem, "fields": {"promo_code": problem}},
         )
-    amount = rate * (body.plan_months - 1 if free else body.plan_months)
+    amount = rate * body.plan_months
 
     # Who this is. First name plus phone, both reduced to a stable key, so the
     # same reader coming back next month lands on the row they already have
@@ -788,14 +650,6 @@ async def create_subscription(body: SubscriberIn) -> SubscribeResponse:
         (row["id"], cycle["cycle"], body.plan_months, plan["currency"],
          amount, rate, applied_code),
     )
-
-    # Nothing to pay — a giveaway code on a one-month plan. There is no checkout
-    # to open for ₹0, so the sign-up is credited here and now, through the same
-    # door a payment comes through: the reader is filed, counted for this
-    # edition, and both emails go out.
-    if amount == 0:
-        reader = await _credit(payment_row, None)
-        return SubscribeResponse(subscription=_out(reader), payment=None)
 
     return SubscribeResponse(
         subscription=_out(row),

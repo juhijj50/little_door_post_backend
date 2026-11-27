@@ -1,9 +1,14 @@
-"""Photographs: the gallery, and each edition's envelope.
+"""The one photograph the site shows: what is in the envelope.
 
 Uploaded from the admin panel into Postgres, published from there into the
 site's own repository (publish.py), and then emptied from the database — the
 row stays, its bytes go. /api/media/{id} serves the bytes while they are here,
 and afterwards sends the browser to the site's copy.
+
+Which photograph it is, is one row in `site_settings` under `inside_media_id`.
+There was a gallery and a set of section backgrounds here until Nov 2026; the
+landing page now has three fixed sections and one editable picture, and the
+rest went with the panel tabs that fed them.
 
 An upload is trusted for nothing. Its type is read from the file's own first
 bytes — the browser's Content-Type is ignored — and only JPEG, PNG and WebP
@@ -17,20 +22,16 @@ import uuid
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 
-from .db import fetch_all, fetch_one
+from .db import fetch_one
 
 # The panel shrinks photos before sending them, so a real upload is a few
 # hundred kilobytes. This is the ceiling for one that somehow was not.
 MAX_BYTES = 5 * 1024 * 1024
 
-# Enough for years of a monthly club, and a floor under how much of the
-# database a gallery can take.
-MAX_GALLERY = 300
+KINDS = ("inside",)
 
-KINDS = ("gallery", "envelope", "site")
-
-# The three places on the site whose picture is set from the panel.
-SLOTS = ("hero", "meet", "subscribe")
+# Where the chosen photograph's id is kept, in `site_settings`.
+INSIDE_KEY = "inside_media_id"
 
 
 def sniff(data: bytes) -> str | None:
@@ -84,13 +85,6 @@ async def save(kind: str, data: bytes, caption: str | None) -> dict:
         raise HTTPException(
             status_code=415, detail="Only JPEG, PNG and WebP photos can be uploaded."
         )
-    if kind == "gallery":
-        count = await fetch_one("select count(*)::int as n from media where kind = 'gallery'")
-        if count["n"] >= MAX_GALLERY:
-            raise HTTPException(
-                status_code=409,
-                detail=f"The gallery is full ({MAX_GALLERY} photos). Delete some first.",
-            )
     return await fetch_one(
         """
         insert into media (kind, content_type, data, byte_size, caption)
@@ -101,43 +95,42 @@ async def save(kind: str, data: bytes, caption: str | None) -> dict:
     )
 
 
-async def gallery() -> list[dict]:
-    """The gallery, newest first. Never `select *` here — that would pull every
-    photograph's bytes out of the database to list their captions."""
-    rows = await fetch_all(
-        "select id, caption, byte_size, created_at from media "
-        "where kind = 'gallery' order by created_at desc"
+async def inside_id() -> uuid.UUID | None:
+    """The id of the photograph under "What's Inside ?", or None."""
+    row = await fetch_one(
+        "select value from site_settings where key = %s", (INSIDE_KEY,)
     )
-    return [
-        {
-            "id": str(r["id"]),
-            "url": url(r["id"]),
-            "caption": r["caption"] or "",
-            "byte_size": r["byte_size"],
-            "created_at": r["created_at"].isoformat(),
-        }
-        for r in rows
-    ]
+    if not row or not row["value"]:
+        return None
+    try:
+        return uuid.UUID(row["value"])
+    except ValueError:
+        # Somebody put something else in the row by hand. Treat it as unset
+        # rather than failing every page load over it.
+        return None
 
 
-async def site_images() -> dict[str, str | None]:
-    """The panel-set picture for each slot, or None where the built-in one
-    stands — plus `meetText`, the colour of the words over Meet Iris:
-    "light" (white, the default) or "dark" (black)."""
-    rows = await fetch_all(
-        "select slot, media_id, text_tone, pos_x, pos_y, zoom from site_images"
+async def inside() -> dict:
+    """The photograph the landing page's middle section shows: its id and the
+    path to load it from, or nulls if none has been uploaded."""
+    media_id = await inside_id()
+    return {"id": str(media_id) if media_id else None, "url": url(media_id)}
+
+
+async def set_inside(media_id: uuid.UUID | None) -> None:
+    if media_id is None:
+        await fetch_one(
+            "delete from site_settings where key = %s returning key", (INSIDE_KEY,)
+        )
+        return
+    await fetch_one(
+        """
+        insert into site_settings (key, value) values (%s, %s)
+        on conflict (key) do update set value = excluded.value, updated_at = now()
+        returning key
+        """,
+        (INSIDE_KEY, str(media_id)),
     )
-    chosen = {r["slot"]: url(r["media_id"]) for r in rows}
-    tones = {r["slot"]: r["text_tone"] for r in rows}
-    # How each picture sits in its frame — see site_images in schema.sql.
-    frames = {
-        r["slot"]: {"x": r["pos_x"], "y": r["pos_y"], "zoom": r["zoom"]} for r in rows
-    }
-    return {
-        **{slot: chosen.get(slot) for slot in SLOTS},
-        "meetText": tones.get("meet") or "light",
-        "frames": {slot: frames.get(slot) or {"x": 50, "y": 50, "zoom": 100} for slot in SLOTS},
-    }
 
 
 router = APIRouter(prefix="/api", tags=["media"])

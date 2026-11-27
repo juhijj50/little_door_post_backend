@@ -13,22 +13,22 @@ The database stays the place the panel edits and the place the charge is worked
 out from. This module copies what the site shows out of it:
 
     src/content/prices.js    the rate card
-    src/content/envelope.js  the edition on sale, and what is in its envelope
-    src/content/images.js    hero / Meet Iris / sign-up pictures, and the gallery
-    src/content/design.js    the colour choices
-    public/media/<id>.<ext>  every photograph those files point at
+    src/content/inside.js    the "What's Inside ?" photograph
+    public/media/<id>.<ext>  that photograph
 
 One publish is ONE commit (the Git Data API: blobs, a tree, a commit, a ref
-update), however many files changed — otherwise ten gallery uploads would start
-ten site builds. Photographs are named by their id and never change, so one
-already in the repository is left alone; one nothing points at any more is
-deleted.
+update), however many files changed. Photographs are named by their id and
+never change, so one already in the repository is left alone.
+
+Nothing in public/media is ever deleted by a publish. A replaced photograph
+leaves its file behind, unreferenced and a few hundred kilobytes; that is a
+cheaper mistake than a publish that deletes a picture something still points
+at. Tidy the folder by hand if it ever matters.
 
 The repository is where a photograph LIVES. The database holds its bytes only
 on the way there: once a photograph has been in the repository for a while its
 `media.data` is emptied (the row stays — id, type, caption), and the panel is
-sent to the site's copy instead (see media.serve). Only files named like that are ever deleted, so anything put in
-public/media by hand is safe.
+sent to the site's copy instead (see media.serve).
 
 Saves in the panel call schedule(), which waits a few seconds for more changes
 and then publishes once. publish() does it right now. The outcome is kept in
@@ -42,7 +42,6 @@ import base64
 import hashlib
 import json
 import logging
-import re
 import urllib.error
 import urllib.request
 import uuid
@@ -50,7 +49,7 @@ from datetime import datetime, timezone
 
 from starlette.concurrency import run_in_threadpool
 
-from . import cycles, design, media, plans
+from . import media, plans
 from .config import get_settings
 from .db import fetch_all
 
@@ -59,13 +58,10 @@ log = logging.getLogger("littledoorpost.publish")
 API = "https://api.github.com"
 CONTENT_DIR = "src/content"
 MEDIA_DIR = "public/media"
-# Only files we named ourselves are ever deleted: <uuid>.<ext>.
-OWN_MEDIA = re.compile(rf"^{re.escape(MEDIA_DIR)}/[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-"
-                       r"[0-9a-f]{4}-[0-9a-f]{12}\.(webp|jpg|png)$")
 EXT = {"image/webp": "webp", "image/jpeg": "jpg", "image/png": "png"}
 
-# How long to wait for further changes before publishing. Ten gallery photos
-# uploaded one after another are one publish, not ten.
+# How long to wait for further changes before publishing. Four prices saved
+# one after another are one publish, not four.
 DEBOUNCE_SECONDS = 10
 
 # How long a photograph's bytes stay in the database after it was uploaded,
@@ -185,7 +181,7 @@ def _inspect() -> dict:
     return {"commit": commit_sha, "tree": tree_sha, "files": files}
 
 
-def _commit(repo: dict, texts: dict[str, str], photos: dict[str, bytes], keep: set[str]) -> dict | None:
+def _commit(repo: dict, texts: dict[str, str], photos: dict[str, bytes]) -> dict | None:
     """One commit with every change, or None if nothing differs."""
     s = get_settings()
     existing = repo["files"]
@@ -202,11 +198,6 @@ def _commit(repo: dict, texts: dict[str, str], photos: dict[str, bytes], keep: s
                                           "encoding": "base64"})
         entries.append({"path": path, "mode": "100644", "type": "blob", "sha": blob["sha"]})
         changed.append(path)
-
-    for path in existing:
-        if OWN_MEDIA.match(path) and path not in keep:
-            entries.append({"path": path, "mode": "100644", "type": "blob", "sha": None})
-            changed.append(path)
 
     if not entries:
         return None
@@ -225,85 +216,45 @@ def _commit(repo: dict, texts: dict[str, str], photos: dict[str, bytes], keep: s
 
 # ── what the site shows, out of the database ────────────────────────────────
 
-def _id_of(url: str | None) -> str | None:
-    """'/api/media/<id>' -> '<id>'."""
-    return url.rsplit("/", 1)[-1] if url else None
-
-
 async def _snapshot(in_repo: set[str]) -> tuple[dict[str, str], dict[str, str]]:
-    """The four content files as text, and each photograph's id -> repo path.
+    """The two content files as text, and the photograph's id -> repo path.
 
-    `in_repo` is every file the repository holds. A photograph counts only if
-    it can actually be put on the site: it is there already, or the database
-    still has its bytes to send."""
-    edition = await cycles.current()
-    items = await cycles.contents_for(edition)
+    `in_repo` is every file the repository holds. The photograph counts only
+    if it can actually be put on the site: it is there already, or the
+    database still has its bytes to send.
+    """
     catalogue = await plans.catalogue()
-    gallery = await media.gallery()
-    site = await media.site_images()
-    theme = await design.theme()
+    inside_id = await media.inside_id()
 
-    wanted = {g["id"] for g in gallery}
-    wanted |= {i for i in (_id_of(site[s]) for s in media.SLOTS) if i}
-    envelope_id = str(edition["envelope_media_id"]) if edition.get("envelope_media_id") else None
-    if envelope_id:
-        wanted.add(envelope_id)
+    paths: dict[str, str] = {}
+    if inside_id:
+        row = await fetch_all(
+            "select id, content_type, data is not null as has_bytes "
+            "from media where id = %s",
+            (inside_id,),
+        )
+        for r in row:
+            path = repo_path(r["id"], r["content_type"])
+            if r["has_bytes"] or path in in_repo:
+                paths[str(r["id"])] = path
 
-    rows = await fetch_all(
-        "select id, content_type, data is not null as has_bytes from media where id = any(%s)",
-        ([uuid.UUID(i) for i in wanted],),
-    ) if wanted else []
-    paths = {
-        str(r["id"]): repo_path(r["id"], r["content_type"]) for r in rows
-        if r["has_bytes"] or repo_path(r["id"], r["content_type"]) in in_repo
-    }
-
-    def src(media_id: str | None) -> str | None:
+    def src(media_id) -> str | None:
         # Public path, as the browser asks for it: public/ is the site's root.
-        return "/" + paths[media_id].removeprefix("public/") if media_id in paths else None
+        key = str(media_id) if media_id else None
+        return "/" + paths[key].removeprefix("public/") if key in paths else None
 
     def js(data: dict) -> str:
         return HEADER + "export default " + json.dumps(data, indent=2, ensure_ascii=False) + ";\n"
 
     texts = {
         f"{CONTENT_DIR}/prices.js": js({"published": True, "plans": catalogue}),
-        f"{CONTENT_DIR}/envelope.js": js({
-            "published": True,
-            "edition": cycles.describe(edition),
-            "items": [{"title": i["title"], "detail": i.get("detail", "")} for i in items],
-            "image": src(envelope_id),
-        }),
-        f"{CONTENT_DIR}/images.js": js({
-            "published": True,
-            **{slot: src(_id_of(site[slot])) for slot in media.SLOTS},
-            "meetText": site["meetText"],
-            "frames": site["frames"],
-            "gallery": [{"src": src(g["id"]), "caption": g["caption"]}
-                        for g in gallery if src(g["id"])],
-        }),
-        f"{CONTENT_DIR}/design.js": js({"published": True, "theme": theme}),
+        f"{CONTENT_DIR}/inside.js": js({"published": True, "image": src(inside_id)}),
     }
     return texts, paths
 
 
 async def _publish() -> dict:
     repo = await run_in_threadpool(_inspect)
-
-    # An edition that is over has no use for its envelope photograph: the site
-    # only ever shows the one on sale. Its row goes (the foreign key empties
-    # cycles.envelope_media_id), and with nothing pointing at it the file is
-    # deleted from the repository in the commit below. An edition written ahead
-    # of time keeps its photograph, in the database, until it goes on sale.
-    cleared = await fetch_all(
-        """
-        delete from media where kind = 'envelope' and id in (
-            select c.envelope_media_id from cycles c, current_edition e
-            where c.cycle < e.cycle and c.envelope_media_id is not null
-        ) returning id
-        """
-    )
-    if cleared:
-        log.info("removed %d envelope photographs of past editions", len(cleared))
 
     texts, paths = await _snapshot(set(repo["files"]))
 
@@ -318,7 +269,7 @@ async def _publish() -> dict:
         )
         photos = {missing[str(r["id"])]: bytes(r["data"]) for r in rows}
 
-    result = await run_in_threadpool(_commit, repo, texts, photos, set(paths.values())) or {}
+    result = await run_in_threadpool(_commit, repo, texts, photos) or {}
 
     # Photographs that were in the repository before this publish began, and
     # were uploaded long enough ago for the site to have rebuilt: the database

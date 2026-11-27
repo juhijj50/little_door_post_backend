@@ -612,3 +612,57 @@ create table if not exists site_settings (
 -- a sign-up quoting it is not charged for that edition's envelope (see
 -- app/giveaway.py). Null means that edition has no giveaway.
 alter table cycles add column if not exists giveaway_code text;
+
+
+-- ════════════════════════════════════════════════════════════════════════════
+-- November 2026: one page, three sections
+-- ════════════════════════════════════════════════════════════════════════════
+--
+-- The landing page became three fixed sections — the hero, "What's Inside ?"
+-- and the order form — and the admin panel lost every tab but Prices, the one
+-- photograph, Readers and Account. What those tabs wrote is cleared out here.
+--
+-- Nothing below touches `subscribers`, `payments`, `deliveries` or
+-- `signup_attempts`. The orders and the money are untouched.
+
+
+-- ── the month on sale now follows the calendar ──────────────────────────────
+-- app/cycles.py works it out: this month until the 5th, next month from the
+-- 6th, and the first request of a new month closes the one before it. The
+-- Edition tab that used to do that by hand is gone, and with it the per-edition
+-- envelope contents and giveaway codes.
+alter table cycles drop column if exists contents;
+alter table cycles drop column if exists giveaway_code;
+alter table cycles drop constraint if exists cycles_envelope_media_fk;
+alter table cycles drop column if exists envelope_media_id;
+
+
+-- ── the gallery and the section backgrounds are gone ────────────────────────
+-- `media` now holds one kind of photograph: the one under "What's Inside ?".
+-- The gallery, envelope and background pictures are still in the site's own
+-- repository (react-app/public/media/*) — a publish never deletes a file — so
+-- clearing their rows here loses nothing but the database copies.
+drop table if exists site_images;
+delete from media where kind <> 'inside';
+
+drop index if exists media_gallery_idx;
+alter table media drop constraint if exists media_kind_check;
+alter table media add constraint media_kind_check check (kind = 'inside');
+
+
+-- ── site_settings, repurposed ───────────────────────────────────────────────
+-- It held the Design tab's colour choices. Those are fixed in the site's own
+-- stylesheet now (react-app/src/brand-tokens.css), and the table keeps one row:
+-- `inside_media_id`, the id of the photograph the middle section shows.
+delete from site_settings where key in ('buttons', 'headings', 'form', 'numbers');
+
+
+-- ── international_interest: kept on purpose ─────────────────────────────────
+-- Nothing writes to it any more — the "tell me when you post to my country"
+-- form went with the rest of the page. The rows are NOT dropped: every one of
+-- them is somebody who asked to be told when we post to their country, and we
+-- now do. Write to them, then:
+--
+--     select instagram, country, email from international_interest
+--       order by created_at;          -- the list
+--     drop table international_interest;   -- once they have all been told
