@@ -39,6 +39,9 @@ See *How a subscription is counted down* below.
 
 `app/countries.py` is the rule, and `/api/config` serves the same list to the
 form, so the dropdown cannot offer somewhere an order would be refused for.
+The site also ships a copy of `INTERNATIONAL` (`react-app/src/countries.js`)
+to fill the dropdown while this service is still waking up — **change the two
+together.**
 
 The **twenty-seven EU member states** are excluded on purpose, and only those:
 consumer law there gives a distance buyer fourteen days to withdraw and be
