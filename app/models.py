@@ -270,6 +270,16 @@ class PasswordIn(BaseModel):
     new_password: str = Field(min_length=10, max_length=200)
 
 
+CYCLE_PATTERN = r"^20\d\d-(0[1-9]|1[0-2])$"
+
+
+class EditionIn(BaseModel):
+    """Which edition is on sale, and whether it has sold out."""
+
+    cycle: Str = Field(pattern=CYCLE_PATTERN, description="'YYYY-MM', e.g. '2026-11'.")
+    status: Literal["open", "sold_out"]
+
+
 class InsideImageIn(BaseModel):
     """The photograph under "What's Inside ?" on the landing page: an id from
     an upload with kind=inside, or null to take it off."""

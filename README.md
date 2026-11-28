@@ -18,21 +18,22 @@ uvicorn app.main:app --reload --port 8000
 
 Interactive docs while it runs: <http://localhost:8000/docs>
 
-## Which month a sign-up buys
+## Which edition a sign-up buys
 
-The calendar decides, and nothing else: **this month until the 5th, next month
-from the 6th**. Pay on 3 November and you are in the November batch; pay on 6
-November and you are in December's. The 5th is the last day an address can
-still make that month's envelopes.
+Whichever one the panel has on sale. **There are no sign-up dates**: the
+Edition tab sets the month and its status, and that is the whole rule.
 
-`cycles.selling_now()` is the whole rule. There is no admin control for it any
-more — the panel's Edition tab went in November 2026 — and nothing is ever
-marked "sold out": to stop taking orders, turn the plans off in the Prices tab
-(`plans.active`), which is what the order form actually reads.
+    October 2026 · open       sign-ups buy the October envelope
+    October 2026 · sold out   the site says so, and sign-ups are refused (409)
+    November 2026 · open      selling again, now for November
 
-**Counting rides on the same clock.** The first request after the month turns
-closes the one before it: every active reader has one envelope counted against
-them, so a one-month reader is finished and a three-month one has two to go.
+`cycles.selling_now()` survives as a fallback for one case only — the
+`current_edition` row having gone missing, where a date-based guess beats a
+crash.
+
+**Moving forward is what counts the envelopes.** Opening November counts
+October against every active reader: a one-month reader finishes, a
+three-month one has two to go. Marking an edition sold out counts nothing.
 See *How a subscription is counted down* below.
 
 ## Where the post goes
@@ -199,9 +200,9 @@ retries non-2xx replies and eventually disables a webhook that keeps failing.
 | Method | Path | What it does |
 | --- | --- | --- |
 | `GET` | `/api/health` | Liveness plus a database ping |
-| `GET` | `/api/config` | Everything the page reads at load: the month on sale, prices, the countries we post to, the "What's Inside ?" photograph |
+| `GET` | `/api/config` | Everything the page reads at load: the edition on sale (open or sold out), prices, the countries we post to, the "What's Inside ?" photograph |
 | `GET` | `/api/media/{id}` | The photograph, cached for good (a new upload is a new id) |
-| `POST` | `/api/subscriptions` | Create or update a sign-up |
+| `POST` | `/api/subscriptions` | Create or update a sign-up — refused with 409 while the edition is sold out |
 | `GET` | `/api/subscriptions/{id}` | Read one back |
 | `POST` | `/api/subscriptions/{id}/order` | Re-open checkout for an unpaid sign-up |
 | `POST` | `/api/subscriptions/{id}/verify` | Confirm a Razorpay payment (signature checked) |
@@ -218,6 +219,8 @@ needs `Authorization: Bearer <token>`, the token `/login` hands back.
 | `POST` | `/api/admin/logout` | End this session |
 | `POST` | `/api/admin/password` | Change your password; signs out every other session |
 | `GET` | `/api/admin/overview` | Everything the dashboard shows |
+| `PUT` | `/api/admin/edition` | `{cycle, status}` — which edition is on sale, open or sold out. Moving forward counts the old edition's envelopes |
+| `POST` | `/api/admin/editions/{cycle}/undo` | Undo that counting, for a month opened by mistake |
 | `GET` | `/api/admin/months/{cycle}/export` | That month's readers as Excel (To post / Signed up) |
 | `GET` | `/api/admin/subscriptions` | Search readers |
 | `POST` | `/api/admin/subscriptions/{id}/status` | Cancel or reinstate a reader |
@@ -227,11 +230,10 @@ needs `Authorization: Bearer <token>`, the token `/login` hands back.
 | `DELETE` | `/api/admin/media/{id}` | Delete a photo the site is not showing |
 | `GET`/`POST` | `/api/admin/publish` | Where the last publish got to / send everything now |
 
-The edition, envelope-contents, gallery, site-image and theme routes were
-retired in November 2026 with the panel tabs that used them. **The month on
-sale now follows the calendar** — this month until the 5th, next month from the
-6th — and the first request of a new month counts the previous month's
-envelopes against every reader. See `app/cycles.py`.
+The envelope-contents, gallery, site-image and theme routes were retired in
+November 2026 with the panel tabs that used them. The Edition tab and its two
+routes stay: putting a month on sale, marking it sold out, and undoing a
+mistaken move are still done by hand. See `app/cycles.py`.
 
 **Security, in short.** Passwords are stored as salted scrypt hashes, never as
 text; accounts are made only with `python -m app.create_admin`, so there is no
@@ -352,10 +354,10 @@ see it: a subscriber row records what was actually charged, and history must not
 be rewritten by a later price change. From October 2026: India ₹549 / ₹500 /
 ₹450 a month for 1 / 3 / 12 months; abroad $13 for one letter.
 
-**`cycles`** is one row per month an envelope goes out in. **The month on sale
-follows the calendar**: this month until the 5th, next month from the 6th
-(`cycles.selling_now()`). `current_edition` caches which one that is, and every
-purchase records the month it bought into, in `payments.cycle`.
+**`cycles`** is one row per *edition* — the month an envelope goes out — with
+its status (`open` or `sold_out`). Which edition is on sale is set by hand in
+the admin panel and kept in `current_edition`; every purchase records the
+edition it bought into, in `payments.cycle`.
 
 **`subscribers`** carries `plan_months` (1, 3, 6 or 12) and `deliveries_remaining`,
 a counter that starts at the plan length *when the payment clears*, not at
@@ -377,15 +379,16 @@ atomic — a dropped connection cannot leave half the list decremented — and
 `last_counted_cycle < :cycle` makes it idempotent, so running it twice for the
 same month is a no-op the second time.
 
-**When it runs.** The first request after the calendar moves on. `cycles.
-current()` notices that the month it has cached is behind `selling_now()`,
-hands over to the new month and counts the old one (`close_edition()`). Only
-the month that was on sale is counted, since it is the only one anybody could
-have bought into.
+**When it runs.** When the panel *moves past an edition* — when November goes
+on sale, October is counted (`cycles.close_edition()`). Marking October sold
+out does not count it; only moving on does. Only the edition that was on sale
+is counted, since it is the only one anybody could have bought into.
 
-The hand-over is one statement — `update current_edition ... where cycle <
-:wanted` — so of two requests arriving in the same instant exactly one does
-the counting; the other finds the row already moved.
+It is reversible: `POST /api/admin/editions/{cycle}/undo` deletes that
+edition's `deliveries` rows, gives every reader the envelope back and puts the
+edition back on the site. Only the most recent counted edition, and only once
+a later one is on the site — otherwise newer counts would sit on top of a
+history that no longer matches them.
 
 The export still lists October's readers after the count: its **To post** sheet
 takes in everyone counted *for* October, so the list is right while the
@@ -398,8 +401,9 @@ never counted for an envelope already packed without it.
 **Housekeeping.** `cycles.sweep()` reconciles payments left pending at the
 gateway, discards sign-ups abandoned for 24 hours, and clears expired admin
 sessions. It rides on `GET /api/config` and the panel's overview, since
-Render's free plan has no cron — and so does moving the month on, which is
-`current()`'s job rather than the sweep's.
+Render's free plan has no cron. Moving the edition on is deliberately *not* in
+there: it counts envelopes, so it has to be somebody's decision rather than a
+clock's.
 
 **Expired, not deleted.** An expired subscription drops off every list
 immediately, but the row stays. A Razorpay chargeback can arrive months after

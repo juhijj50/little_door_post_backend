@@ -7,6 +7,8 @@ Every route here except /login sits behind a signed-in session (see app/auth.py)
     POST   /logout                      sign out
     POST   /password                    change your password
     GET    /overview                    everything the dashboard shows
+    PUT    /edition                     which edition is on sale; open or sold out
+    POST   /editions/{cycle}/undo       undo a mistaken "Open next month"
     GET    /months/{cycle}/export       that month's readers, as Excel
     GET    /subscriptions               look a reader up
     POST   /subscriptions/{id}/status   cancel or reinstate a reader
@@ -17,9 +19,9 @@ Every route here except /login sits behind a signed-in session (see app/auth.py)
     GET    /publish                     is the site up to date with the panel?
     POST   /publish                     send everything to the site now
 
-The edition, envelope-contents, gallery and design routes were retired in
+The envelope-contents, gallery, site-image and theme routes were retired in
 Nov 2026 with the panel tabs that used them: the landing page is now three
-fixed sections, and the month on sale follows the calendar (app/cycles.py).
+fixed sections and the only picture on it is set by PUT /inside-image.
 
 Saving a price or the photograph also schedules a publish: the site's own
 files are rewritten through the GitHub API a few seconds later — see
@@ -36,6 +38,7 @@ from ..db import fetch_all, fetch_one
 from ..export import edition_workbook
 from ..models import (
     AdminStatusIn,
+    EditionIn,
     InsideImageIn,
     LoginIn,
     PasswordIn,
@@ -99,27 +102,49 @@ async def overview(request: Request) -> dict:
         """
     )
 
-    # Which months the download list offers: every month anybody has been
-    # billed for or counted for, and the one on sale, newest first.
-    months = await fetch_all(
+    # What each edition took, and from how many people. Grouped by currency as
+    # well as by edition: rupees and dollars are both real money and adding
+    # them together would be a lie, so they are shown side by side.
+    edition_stats = await fetch_all(
         """
-        select cycle from cycles
-        where cycle <= %(cycle)s
-        order by cycle desc limit 24
-        """,
-        {"cycle": cycle},
+        select cycle, count(*)::int as signups, currency,
+               coalesce(sum(amount_minor), 0)::bigint as revenue_minor
+        from payments where status = 'paid'
+        group by cycle, currency
+        """
     )
-    known = [m["cycle"] for m in months]
-    if cycle not in known:
-        known.insert(0, cycle)
+    by_cycle: dict[str, dict] = {}
+    for stat in edition_stats:
+        entry = by_cycle.setdefault(stat["cycle"], {"signups": 0, "revenue": []})
+        entry["signups"] += stat["signups"]
+        entry["revenue"].append(plans.display(stat["revenue_minor"], stat["currency"]))
+
+    editions = await fetch_all("select * from cycles order by cycle desc limit 24")
+    posted = {
+        r["cycle"]: r["n"]
+        for r in await fetch_all("select cycle, count(*)::int as n from deliveries group by cycle")
+    }
+    latest = await cycles.last_counted()
+    edition_list = []
+    for row in editions:
+        stats = by_cycle.get(row["cycle"], {"signups": 0, "revenue": []})
+        edition_list.append({
+            **cycles.describe(row), **stats,
+            "is_current": row["cycle"] == cycle,
+            # How many readers were counted for it — that edition's envelopes.
+            "posted_to": posted.get(row["cycle"], 0),
+            "counted": row.get("rolled_over_at") is not None,
+            "can_undo": row["cycle"] == latest and row["cycle"] < cycle,
+        })
 
     return {
         "user": {"username": request.state.admin["username"]},
         "edition": cycles.describe(current),
-        "editions": [{"cycle": c, "name": cycles.month_name(c)} for c in known],
+        "editions": edition_list,
         "stats": {
             **counts,
-            "to_post_this_month": len(await cycles.posting_list(cycle)),
+            "signups_this_edition": by_cycle.get(cycle, {}).get("signups", 0),
+            "to_post_this_edition": len(await cycles.posting_list(cycle)),
         },
         "plans": [
             {**p, **plans.as_dict(p), "updated_at": p["updated_at"].isoformat()}
@@ -129,6 +154,49 @@ async def overview(request: Request) -> dict:
         "email": {"transport": mail.transport(), "last": mail.last_result},
         "publish": publish.describe(),
     }
+
+
+# ── editions ────────────────────────────────────────────────────────────────
+
+@router.put("/edition")
+async def set_edition(body: EditionIn) -> dict:
+    """Put an edition on sale, mark it sold out, or move on to another month.
+
+    Moving forward counts the envelopes of the edition that was on sale — a
+    one-month October reader is finished once November is on sale, a
+    three-month one has two to go. Safe to repeat: nobody is counted twice for
+    one month.
+    """
+    before = await cycles.current()
+    row = await cycles.set_current(body.cycle, body.status)
+    counted = {}
+    if body.cycle > before["cycle"]:
+        counted[before["cycle"]] = await cycles.close_edition(before["cycle"])
+    return {"edition": cycles.describe(row), "counted": counted}
+
+
+@router.post("/editions/{cycle}/undo")
+async def undo_count(cycle: str) -> dict:
+    """Undo a mistaken "Open next month": give every reader counted for this
+    edition their envelope back, and put this edition back on the site.
+
+    Only the most recent counted edition, and only once the site has moved
+    past it — undoing an older month would leave the newer counts on top of
+    a history that no longer matches them.
+    """
+    if not cycles.valid_cycle(cycle):
+        raise HTTPException(status_code=422, detail="An edition is written YYYY-MM.")
+    current = await cycles.current()
+    latest = await cycles.last_counted()
+    if latest != cycle or cycle >= current["cycle"]:
+        raise HTTPException(
+            status_code=409,
+            detail="Only the most recently counted edition can be undone, "
+            "and only while a later edition is on the site.",
+        )
+    given_back = await cycles.undo_edition(cycle)
+    row = await cycles.get(cycle)
+    return {"edition": cycles.describe(row), "given_back": given_back}
 
 
 # ── readers ─────────────────────────────────────────────────────────────────

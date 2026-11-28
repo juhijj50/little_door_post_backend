@@ -54,6 +54,14 @@ def _out(row: dict) -> SubscriptionOut:
     )
 
 
+def sold_out_message(edition: dict) -> str:
+    described = cycles.describe(edition)
+    return (
+        f"The {described['name']} edition is sold out. "
+        f"The {described['next']['name']} edition opens soon — nothing has been charged."
+    )
+
+
 async def _open_payment(attempt_id) -> dict | None:
     """The unpaid purchase behind a sign-up attempt, if any."""
     return await fetch_one(
@@ -88,6 +96,19 @@ async def _payment_for(row: dict, payment: dict | None = None) -> PaymentOut:
 
     amount, currency = payment["amount_minor"], payment["currency"]
     shown = plans.display(amount, currency)
+
+    # Sold out since this sign-up was started: no new order. An order already
+    # open in Razorpay can still complete, and is honoured if it does — the
+    # money has moved by then — but nobody is handed a fresh way to pay.
+    edition = await cycles.current()
+    if not edition["open"]:
+        return PaymentOut(
+            enabled=False,
+            amount_minor=amount,
+            amount_display=shown,
+            currency=currency,
+            message=sold_out_message(edition),
+        )
 
     if not payments.payments_available():
         return PaymentOut(
@@ -470,9 +491,9 @@ async def reconcile_pending_payments() -> dict:
 
 @router.get("/config")
 async def config() -> dict:
-    """Everything the page reads at load, in one request: the month a sign-up
-    starts with, the prices, the countries we post to, and the "What's Inside ?"
-    photograph.
+    """Everything the page reads at load, in one request: the edition on sale
+    and whether it has sold out, the prices, the countries we post to, and the
+    "What's Inside ?" photograph.
 
     One request rather than several on purpose — the API sleeps on Render's
     free tier, and this is the call that wakes it.
@@ -482,6 +503,8 @@ async def config() -> dict:
 
     return {
         "edition": cycles.describe(edition),
+        # Kept for anything still reading the old names.
+        "signupOpen": edition["open"],
         "cycle": edition["cycle"],
         "plans": await plans.catalogue(),
         "paymentsEnabled": payments.payments_available(),
@@ -507,6 +530,14 @@ async def config() -> dict:
 async def create_subscription(body: SubscriberIn) -> SubscribeResponse:
     await cycles.sweep()
     cycle = await cycles.current()
+
+    # Sold out is set by hand from the admin panel, and it is a hard stop: the
+    # page says so too, but a page is a suggestion and this is the rule.
+    if not cycle["open"]:
+        raise HTTPException(
+            status_code=409,
+            detail={"error": sold_out_message(cycle), "fields": {}, "soldOut": True},
+        )
 
     plan = await plans.get(body.region, body.plan_months)
     if not plan:

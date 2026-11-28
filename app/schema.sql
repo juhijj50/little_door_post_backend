@@ -619,18 +619,19 @@ alter table cycles add column if not exists giveaway_code text;
 -- ════════════════════════════════════════════════════════════════════════════
 --
 -- The landing page became three fixed sections — the hero, "What's Inside ?"
--- and the order form — and the admin panel lost every tab but Prices, the one
--- photograph, Readers and Account. What those tabs wrote is cleared out here.
+-- and the order form — and the admin panel lost the Envelope, Gallery and
+-- Design tabs. What those tabs wrote is cleared out here. Edition, Prices,
+-- Readers and Account stay, so `cycles.status` and `current_edition` are
+-- untouched: an edition is still put on sale and marked sold out by hand.
 --
 -- Nothing below touches `subscribers`, `payments`, `deliveries` or
 -- `signup_attempts`. The orders and the money are untouched.
 
 
--- ── the month on sale now follows the calendar ──────────────────────────────
--- app/cycles.py works it out: this month until the 5th, next month from the
--- 6th, and the first request of a new month closes the one before it. The
--- Edition tab that used to do that by hand is gone, and with it the per-edition
--- envelope contents and giveaway codes.
+-- ── an edition is a month and a status, and nothing else now ───────────────
+-- The Envelope tab is gone, so an edition no longer carries what is in its
+-- envelope, a photograph of it, or a giveaway code. It keeps `status`
+-- (open / sold_out) and `rolled_over_at`, which the Edition tab still sets.
 alter table cycles drop column if exists contents;
 alter table cycles drop column if exists giveaway_code;
 alter table cycles drop constraint if exists cycles_envelope_media_fk;
